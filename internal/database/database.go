@@ -7,16 +7,18 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
+	_ "github.com/golang-migrate/migrate/v4/source/file"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/joho/godotenv/autoload"
 )
 
 type Service interface {
 	Health() map[string]string
-
 	Close() error
+	DB() *sql.DB
 }
 
 type service struct {
@@ -24,30 +26,54 @@ type service struct {
 }
 
 var (
-	database   = os.Getenv("DB_DATABASE")
-	password   = os.Getenv("DB_PASSWORD")
-	username   = os.Getenv("DB_USERNAME")
-	port       = os.Getenv("DB_PORT")
-	host       = os.Getenv("DB_HOST")
-	schema     = os.Getenv("DB_SCHEMA")
 	dbInstance *service
+	dbOne      sync.Once
+	initErr    error
 )
 
-func New() Service {
-	if dbInstance != nil {
-		return dbInstance
+func New() (Service, error) {
+	dbOne.Do(func() {
+		database := os.Getenv("DB_DATABASE")
+		password := os.Getenv("DB_PASSWORD")
+		username := os.Getenv("DB_USERNAME")
+		port := os.Getenv("DB_PORT")
+		host := os.Getenv("DB_HOST")
+
+		connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable", username, password, host, port, database)
+		db, err := sql.Open("pgx", connStr)
+		if err != nil {
+			initErr = err
+			return
+		}
+
+		db.SetMaxOpenConns(20)
+		db.SetMaxIdleConns(10)
+		db.SetConnMaxLifetime(time.Hour)
+		db.SetConnMaxLifetime(30 * time.Minute)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := db.PingContext(ctx); err != nil {
+			initErr = fmt.Errorf("failed to ping database: %w", err)
+			return
+		}
+
+		dbInstance = &service{
+			db: db,
+		}
+
+		log.Println("Database connection pool initialized")
+	})
+
+	if initErr != nil {
+		return nil, initErr
 	}
 
-	connStr := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable&search_path=%s", username, password, host, port, database, schema)
-	db, err := sql.Open("pgx", connStr)
-	if err != nil {
-		log.Fatal(err)
-	}
+	return dbInstance, nil
+}
 
-	dbInstance = &service{
-		db: db,
-	}
-	return dbInstance
+func (s *service) DB() *sql.DB {
+	return s.db
 }
 
 func (s *service) Health() map[string]string {
@@ -60,7 +86,7 @@ func (s *service) Health() map[string]string {
 	if err != nil {
 		stats["status"] = "down"
 		stats["error"] = fmt.Sprintf("db down: %v", err)
-		log.Fatalf("db down: %v", err)
+		log.Printf("db down: %v", err)
 		return stats
 	}
 
@@ -96,6 +122,6 @@ func (s *service) Health() map[string]string {
 }
 
 func (s *service) Close() error {
-	log.Printf("Disconnected from database: %s", database)
+	log.Printf("Disconnected from database")
 	return s.db.Close()
 }
